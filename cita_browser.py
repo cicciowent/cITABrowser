@@ -1613,6 +1613,14 @@ class CitaBrowser(QMainWindow):
         self._dopo_token = None
         self._veloce_piano: list = []
         self._dl_origine = None
+        # Gate "app cons-web pronta" (stesso schema delle Massive): timestamp del boot
+        # Angular (funzionalita-autorizzate/area/...) e retry 409 per tipo lista.
+        self._area_boot_ts: float = 0.0
+        self._lista_start_ts: float = 0.0
+        self._retry_409_liste: dict[str, int] = {}
+        # Evita doppi avvii durante l'attesa del boot cons-web (il pulsante download
+        # resta momentaneamente attivo prima che _setup_pagina_dl lo disabiliti).
+        self._avvio_in_corso: bool = False
 
         # Download
         self._log_lines: list[str] = []
@@ -1696,7 +1704,13 @@ class CitaBrowser(QMainWindow):
 
             def interceptRequest(self, info: QWebEngineUrlRequestInfo):
                 url = info.requestUrl().toString()
-                
+
+                # Segnale di boot dell'app Angular: quando la pagina chiama
+                # funzionalita-autorizzate/area/... ha ottenuto il token dell'area.
+                # Serve a non lanciare le liste prima che il token sia valido (HTTP 409).
+                if "funzionalita-autorizzate/area/" in url:
+                    browser._area_boot_ts = time.monotonic()
+
                 # Intercetta solo endpoint di interesse AdE
                 if "cons-services/rs/" in url:
                     if "/fe/emesse/" in url:
@@ -2385,7 +2399,8 @@ class CitaBrowser(QMainWindow):
                 urls.append((self._last_api_ricevute.split("?")[0], "ricevute"))
             self._dl_log("Direzione sconosciuta — scarico entrambe")
         self._pending_lists = list(urls)
-        self._retried_409_liste = set()
+        self._retry_409_liste = {}
+        self._lista_start_ts = time.monotonic()
         self._all_fatture: list = []
         self._fetch_next_lista()
 
@@ -2452,19 +2467,34 @@ class CitaBrowser(QMainWindow):
             if snippet:
                 self._dl_log(f"    Risposta: {snippet}")
 
-            # Auto-ripristino su 409 (Conflict): sessione fredda o token ruotato
-            if not hasattr(self, "_retried_409_liste"):
-                self._retried_409_liste = set()
-            if str(status) == "409" and tipo not in self._retried_409_liste:
-                self._retried_409_liste.add(tipo)
-                if not self._last_b2bcookie or self._is_tab_in_wizard():
-                    self._dl_log(f"  HTTP 409 {tipo}: utenza di lavoro non confermata su AdE (b2bcookie mancante)")
-                else:
-                    self._dl_log(f"  Ripristino sessione AdE (HTTP 409) con handshake e retry {tipo}...")
+            # Auto-ripristino su 409 (Conflict): token dell'area non ancora valido.
+            # Non basta il b2b: subito dopo il wizard la scheda può essere ancora su
+            # /instr/ e il token dell'area (cons-web) non è stato emesso. Stesso schema
+            # della lista richieste Massive: si ritenta con il token del 409 e, se il
+            # boot Angular non è mai stato visto, si riporta prima la scheda su cons-web.
+            if str(status) == "409":
+                # Contatore per URL lista (le categorie "ricevute" condividono il tipo:
+                # non devono consumarsi i retry a vicenda).
+                chiave = getattr(self, "_current_lista_url", tipo) or tipo
+                tentativi = self._retry_409_liste.get(chiave, 0)
+                if tentativi < 3:
+                    self._retry_409_liste[chiave] = tentativi + 1
+                    self._dl_log(f"  HTTP 409 {tipo}: token utenza non ancora valido "
+                                 f"(riprovo {tentativi + 1}/3)...")
                     if getattr(self, "_current_lista_url", None):
                         self._pending_lists.insert(0, (self._current_lista_url, tipo))
-                    self._sincronizza_token_sessione(lambda _: QTimer.singleShot(1000, self._fetch_next_lista))
+                    tab = self._tab_ivaservizi()
+                    if tab and tentativi == 0 and not self._is_tab_in_wizard() \
+                            and self._area_boot_ts < self._lista_start_ts:
+                        # Boot Angular mai visto dopo l'avvio delle liste: prima di
+                        # ritentare lascio che cons-web completi l'avvio.
+                        self._posiziona_cons_web(
+                            tab, lambda: QTimer.singleShot(500, self._fetch_next_lista))
+                        return
+                    QTimer.singleShot(2500, self._fetch_next_lista)
                     return
+                self._dl_log(f"  HTTP 409 {tipo}: utenza di lavoro non confermata su AdE "
+                             f"(dopo 3 tentativi)")
         else:
             fatture = result.get("fatture", [])
             for f in fatture:
@@ -2719,6 +2749,7 @@ class CitaBrowser(QMainWindow):
     # ── Retry/esiti: helpers ─────────────────────────────────────────────
     def _dl_occupato(self) -> bool:
         return (self._page_for_dl is not None
+                or getattr(self, "_avvio_in_corso", False)
                 or getattr(self, "_massivo_pending", False)
                 or getattr(self, "_massivo_job", None) is not None
                 or bool(getattr(self, "_massivo_coda", None)))
@@ -2737,9 +2768,18 @@ class CitaBrowser(QMainWindow):
     def _setup_pagina_dl(self, dopo_inject, titolo: str = "Avvio download via fetch() nel browser") -> bool:
         """Pagina corrente + reset stato + iniezione JS, poi callback. Riusato da tutti i flussi."""
         tab = self._current_tab()
+        # Se la scheda attiva non è AdE, usa quella autenticata sul portale: il fetch()
+        # deve girare nello stesso origin dei cookie/token, non in una scheda qualsiasi.
+        if not tab or "agenziaentrate.gov.it" not in tab.url().toString().lower():
+            tab = self._tab_ivaservizi() or tab
         if not tab:
             QMessageBox.warning(self, "Download", "Nessuna scheda browser aperta.")
             return False
+        try:
+            if tab is not self._current_tab():
+                self.tabs.setCurrentWidget(tab)
+        except Exception:
+            pass
         self._page_for_dl = tab.page()
         self._dl_queue = []
         self._dl_report = {"scaricate": 0, "metadati": 0, "in_attesa": [], "errori": []}
@@ -3945,6 +3985,67 @@ class CitaBrowser(QMainWindow):
             # dopo il wizard la pagina sta reindirizzando: lascio assestare la navigazione
             QTimer.singleShot(2500, _avvia)
         self._assicura_utenza(r, _dopo_utenza)
+
+    def _posiziona_cons_web(self, tab, callback):
+        """Porta la scheda sull'app cons-web (consultazione Fatture) e lascia che Angular
+        completi le chiamate di avvio (tra cui funzionalita-autorizzate/area/... con il
+        token dell'area). Stesso schema collaudato per le Massive: chiamare le liste
+        prima di questo boot restituiva HTTP 409 anche con x-token e b2b presenti."""
+        try:
+            gia = "/cons/cons-web" in tab.url().toString()
+        except Exception:
+            # Scheda chiusa/sostituita durante l'attesa: lascio proseguire il chiamante.
+            callback()
+            return
+        if not gia:
+            self._area_boot_ts = 0.0
+            self._wiz_log("  Apro l'area consultazione Fatture (cons-web)...")
+            try:
+                self.tabs.setCurrentWidget(tab)
+                tab.navigate(f"{BASE_URL}/cons/cons-web/#/fatture/ricerca")
+            except Exception:
+                callback()
+                return
+        inizio = time.monotonic()
+        completo_da = [0.0]
+
+        def _attendi(n: int):
+            def _on(res):
+                # Leggo URL e readyState dallo STESSO documento: tab.url() può riflettere
+                # la navigazione in corso mentre il vecchio documento è ancora "complete".
+                stato, url_doc = "", ""
+                if isinstance(res, str):
+                    try:
+                        _d = json.loads(res)
+                        stato = _d.get("r", "")
+                        url_doc = _d.get("u", "")
+                    except Exception:
+                        pass
+                url_ok = "/cons/cons-web" in url_doc
+                if url_ok and stato == "complete":
+                    if not completo_da[0]:
+                        completo_da[0] = time.monotonic()
+                    # Boot Angular: segnale della chiamata area token, oppure 3s dopo
+                    # il completamento del caricamento (fallback).
+                    boot_ok = self._area_boot_ts >= inizio or \
+                        time.monotonic() - completo_da[0] >= 3.0
+                else:
+                    boot_ok = False
+                if boot_ok:
+                    self._wiz_log("  Area Fatture pronta ✓ (boot Angular rilevato)")
+                    self._sincronizza_token_sessione(lambda _ok: callback())
+                    return
+                if n >= 30:   # ~15s: procedo comunque, ci pensano i retry su 409
+                    self._wiz_log("  Area Fatture: attesa boot scaduta, procedo comunque")
+                    self._sincronizza_token_sessione(lambda _ok: callback())
+                    return
+                QTimer.singleShot(500, lambda: _attendi(n + 1))
+            try:
+                tab.page().runJavaScript(
+                    "JSON.stringify({r: document.readyState, u: location.href});", _on)
+            except Exception:
+                QTimer.singleShot(500, lambda: _attendi(n + 1))
+        QTimer.singleShot(300 if gia else 800, lambda: _attendi(0))
 
     def _posiziona_mass_web(self, tab, callback):
         """Porta la scheda sull'app mass-web e lascia che Angular faccia le sue chiamate
@@ -5295,6 +5396,10 @@ class CitaBrowser(QMainWindow):
 
         self._wiz_log(f"  Login AdE automatico con il profilo '{prof.get('nome', '')}'...")
         self.lbl_status.setText("Login AdE in corso...")
+        # Nuova sessione AdE: l'x-token della sessione precedente non vale più.
+        # Il b2b lo aggiorna da solo il cookie store quando il portale lo riemette.
+        self._last_xtoken = ""
+        self._area_boot_ts = 0.0
         tab = tab or self._tab_login_ade()
         if tab:
             tab.navigate(self._URL_PORTALE_LOGIN)
@@ -5640,7 +5745,10 @@ class CitaBrowser(QMainWindow):
         self._dl_log(msg)
 
     def _ripubblica_wizard_log(self):
-        for m in getattr(self, "_wizard_log", []) or []:
+        voci = getattr(self, "_wizard_log", []) or []
+        if voci:
+            self._dl_log("[riepilogo fasi login/wizard precedenti]")
+        for m in voci:
             self._dl_log(m)
         self._wizard_log = []
 
@@ -5796,6 +5904,15 @@ class CitaBrowser(QMainWindow):
             # il wizard va rifatto anche se la scheda è già dentro il portale.
             if ok:
                 self._utenza_attiva = (tipo, cf)
+                # Il token dell'area è legato all'utenza di lavoro: dopo il cambio va
+                # riemesso da cons-web. Azzerarlo evita di riusare quello pre-wizard.
+                self._last_xtoken = ""
+                self._area_boot_ts = 0.0
+                try:
+                    tab.page().runJavaScript(
+                        "window.__cita_xtoken=''; window.__cita_b2bcookie='';")
+                except Exception:
+                    pass
             if cb_esterno: cb_esterno(ok)
 
         tipo_label = {
@@ -5924,29 +6041,6 @@ class CitaBrowser(QMainWindow):
             self._assicura_utenza(r, _dopo_utenza)
             return
 
-        if not self._last_xtoken:
-            def _tenta_sync(tentativo: int = 1):
-                def _dopo_sync(ok):
-                    if not self._last_xtoken:
-                        target_tab = self._tab_ivaservizi()
-                        if target_tab and tentativo < 3:
-                            self._dl_log(f"  Sessione AdE in fase di sincronizzazione (tentativo {tentativo}/2)... attendo 3s...")
-                            self.lbl_status.setText("Attendo completamento sessione AdE...")
-                            QTimer.singleShot(3000, lambda: _tenta_sync(tentativo + 1))
-                            return
-
-                        QMessageBox.warning(self, "Sessione AdE",
-                                            "Token di sessione AdE (x-token) non rilevato.\n\n"
-                                            "Assicurati che la pagina Fatture e Corrispettivi sia aperta,\n"
-                                            "quindi rilancia la richiesta.")
-                        return
-                    self._esegui_richiesta_veloce(r, _utenza_ok=True)
-
-                self._sincronizza_token_sessione(_dopo_sync)
-
-            _tenta_sync(1)
-            return
-
         try:
             da = _date.fromisoformat(r["da"]); a = _date.fromisoformat(r["a"])
         except Exception:
@@ -5968,20 +6062,93 @@ class CitaBrowser(QMainWindow):
         if not piano:
             QMessageBox.warning(self, "Richieste AdE", "Nessuna categoria valida.")
             return
-        self._dl_origine = {"modo": "veloce", "piva": r["piva"], "soggetto": r.get("soggetto", {})}
 
         def _via():
             self._pending_lists = [(u, t) for (u, t, _l) in piano]
-            self._retried_409_liste = set()   # nuovo giro: il retry su 409 deve essere di nuovo disponibile
+            self._retry_409_liste = {}   # nuovo giro: i retry su 409 tornano disponibili
+            self._lista_start_ts = time.monotonic()
             self._all_fatture = []
             for (_u, _t, _l) in piano:
                 self._dl_log(f"Veloce [{r['piva']}] lista: {_l}")
             self._fetch_next_lista()
 
-        if not self._setup_pagina_dl(self._on_js_injected,
-                                     f"Richiesta veloce PIVA={r['piva']} {r['da']}..{r['a']}"):
+        def _ripristina_pulsante():
+            self._avvio_in_corso = False
+            try:
+                self.btn_dl.setEnabled(True)
+                self.btn_dl.setText(BTN_DL_LABEL)
+            except Exception:
+                pass
+
+        def _avvia_fetch():
+            if not self._last_xtoken:
+                _ripristina_pulsante()
+                QMessageBox.warning(self, "Sessione AdE",
+                                    "Token di sessione AdE (x-token) non rilevato.\n\n"
+                                    "Assicurati che la pagina Fatture e Corrispettivi sia aperta,\n"
+                                    "quindi rilancia la richiesta.")
+                return
+            self._avvio_in_corso = False   # da qui in poi vale _page_for_dl
+            if not self._setup_pagina_dl(self._on_js_injected,
+                                         f"Richiesta veloce PIVA={r['piva']} {r['da']}..{r['a']}"):
+                _ripristina_pulsante()
+                return
+            self._dl_origine = {"modo": "veloce", "piva": r["piva"],
+                                "soggetto": r.get("soggetto", {})}
+            self._dopo_token = _via
+
+        def _dopo_boot():
+            # Il gate cons-web ha già sincronizzato i token. Se ancora manca l'x-token,
+            # faccio un ultimo tentativo di sincronizzazione prima di arrendermi.
+            if self._last_xtoken:
+                _avvia_fetch()
+                return
+            tentativi = {"n": 1}
+
+            def _tenta_sync():
+                def _dopo_sync(ok):
+                    if self._last_xtoken:
+                        _avvia_fetch()
+                        return
+                    if tentativi["n"] < 3:
+                        tentativi["n"] += 1
+                        self._dl_log(f"  Sessione AdE in fase di sincronizzazione "
+                                     f"(tentativo {tentativi['n'] - 1}/2)... attendo 3s...")
+                        self.lbl_status.setText("Attendo completamento sessione AdE...")
+                        QTimer.singleShot(3000, _tenta_sync)
+                        return
+                    _ripristina_pulsante()
+                    QMessageBox.warning(self, "Sessione AdE",
+                                        "Token di sessione AdE (x-token) non rilevato.\n\n"
+                                        "Assicurati che la pagina Fatture e Corrispettivi sia aperta,\n"
+                                        "quindi rilancia la richiesta.")
+
+                self._sincronizza_token_sessione(_dopo_sync)
+
+            _tenta_sync()
+
+        tab = self._tab_ivaservizi()
+        if not tab:
+            QMessageBox.warning(self, "Richiesta veloce",
+                                "Nessuna scheda AdE aperta: accedi al portale e riprova.")
             return
-        self._dopo_token = _via
+        # Dopo il wizard la pagina sta reindirizzando: lascio assestare la navigazione,
+        # poi porto la scheda su cons-web e attendo il boot Angular (token dell'area).
+        # È lo stesso schema già collaudato per le Richieste Massive (che attende 2,5s).
+        self._avvio_in_corso = True
+        self.btn_dl.setEnabled(False)
+        self.btn_dl.setText("Preparo AdE...")
+        self.lbl_status.setText("Preparo la sessione AdE...")
+
+        def _guardia_preparazione():
+            # Rete di sicurezza: se per qualsiasi motivo i callback della pagina non
+            # arrivano (tab chiusa/sostituita), non lasciare il pulsante bloccato.
+            if self._avvio_in_corso and self._page_for_dl is None:
+                self._dl_log("  Preparazione AdE: timeout, ripristino pulsante")
+                _ripristina_pulsante()
+
+        QTimer.singleShot(35000, _guardia_preparazione)
+        QTimer.singleShot(2500, lambda: self._posiziona_cons_web(tab, _dopo_boot))
 
     def _esegui_richiesta_massiva(self, r: dict, _utenza_ok: bool = False):
         """Esegue Massive: upload XML per tipo + registrazione + download risposte quando pronte."""
