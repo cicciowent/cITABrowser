@@ -57,6 +57,7 @@ from modules.crypto_dialogs import FirmaDigitaleDialog
 from modules.productivity_dock import ProductivityDock
 from modules.secure_store import salva_cred, leggi_cred, elimina_cred
 from modules.ip_scanner import IpScannerDialog
+from modules import agente_notturno
 
 # ─────────────────────────────────────────────────────────────────────────────
 # COSTANTI
@@ -1632,6 +1633,9 @@ class CitaBrowser(QMainWindow):
         self._setup_shortcuts()
         self._connect_signals()
         self._setup_ipc_server()
+        # Agente notturno: lanciato con --richiesta <file.json> esegue e poi si chiude
+        self._agente = None
+        QTimer.singleShot(2500, lambda: agente_notturno.da_avvio(self, sys.argv[1:]))
 
         base_dir = Path(__file__).resolve().parent
         for ic_name in ["cita_icona.ico", "assets/cita_icona.ico", "cita_icona.png", "assets/cita_icona.png"]:
@@ -2857,6 +2861,10 @@ class CitaBrowser(QMainWindow):
         self._dl_dirname = ""
         self._dl_mode = ""
 
+        # Agente notturno: l'esito va nel file, non nella finestra degli esiti
+        if self._agente is not None and self._agente.fine_veloce(report):
+            return
+
         if self._retry_dialog is not None:
             self._retry_avanza()
             return
@@ -3887,6 +3895,12 @@ class CitaBrowser(QMainWindow):
 
     def _riepilogo_massivo(self):
         info = self._massivo_info
+        if self._agente is not None:
+            self._agente.fine_massiva(dict(info or {}), list(self._massivo_inviati),
+                                      list(self._massivo_falliti),
+                                      list(getattr(self, "_massivo_limite", []) or []),
+                                      getattr(self, "_massivo_limite_msg", ""),
+                                      getattr(self, "_massivo_incongruente", False))
         righe = []
         for v in self._massivo_inviati:
             righe.append(f"  • {v['id']} ({v['sub']}) → {self.download_dir}/{v['subdir']}/")
@@ -4449,6 +4463,8 @@ class CitaBrowser(QMainWindow):
             QMessageBox.warning(self, "Errore", f"Salvataggio fallito: {e}")
         finally:
             self._btn_dl_ripristina()
+            if self._agente is not None:
+                self._agente.fine_risposta(ctx, result)
 
     def _on_error(self, msg: str):
         self.lbl_status.setText(f"Errore: {msg}")
@@ -5170,6 +5186,9 @@ class CitaBrowser(QMainWindow):
 
     def _handle_external_open_args(self, args: list):
         """Apre i file (PDF, XML, HTML) o URL ricevuti da un secondo processo all'interno dell'istanza attiva."""
+        # Richiesta dell'agente notturno: si esegue senza portare in primo piano la finestra
+        if agente_notturno.gestisci_args(self, args):
+            return
         # 1. Ripristina e porta la finestra in primo piano
         try:
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
